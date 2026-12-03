@@ -14,6 +14,7 @@ import sqlite3
 import uuid
 from typing import Any
 
+from app.db import immediate_tx
 from app.errors import APIError, bad_request, conflict, not_found
 from app.schemas import ConfirmBatchIn, RecordCreate, TrialCreate
 from app.solver import MAX_RECORDS, build_plan, compare_plans, make_option
@@ -62,10 +63,26 @@ def fetch_courses(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     return [dict(r) for r in rows]
 
 
-def fetch_combo_defs(conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
+def revoked_combo_map(conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
+    """combo_id -> 撤回单（dict）；表中存在即表示该组合已被撤回。"""
+    rows = conn.execute("SELECT * FROM combo_revocations").fetchall()
+    return {row["combo_id"]: dict(row) for row in rows}
+
+
+def fetch_combo_defs(
+    conn: sqlite3.Connection, *, include_revoked: bool = False
+) -> dict[str, dict[str, Any]]:
+    revoked_ids: set[str] = set()
+    if not include_revoked:
+        revoked_ids = {
+            row["combo_id"]
+            for row in conn.execute("SELECT combo_id FROM combo_revocations").fetchall()
+        }
     combos: dict[str, dict[str, Any]] = {}
     rows = conn.execute("SELECT id, required_course_id, name, note FROM combos ORDER BY id").fetchall()
     for row in rows:
+        if row["id"] in revoked_ids:
+            continue  # 已撤回组合从目录/试算装载中排除
         items = [
             r[0]
             for r in conn.execute(
@@ -142,7 +159,8 @@ def state_for_planning(conn: sqlite3.Connection, student_id: str) -> dict[str, A
 
     courses = fetch_courses(conn)
     course_by_id = {c["id"]: c for c in courses}
-    combo_defs = fetch_combo_defs(conn)
+    combo_defs = fetch_combo_defs(conn)  # 默认排除已撤回组合
+    revoked = revoked_combo_map(conn)
 
     options_by_req: dict[str, list[dict[str, Any]]] = {c["id"]: [] for c in courses}
     combo_meta: dict[str, dict[str, Any]] = {}
@@ -178,6 +196,7 @@ def state_for_planning(conn: sqlite3.Connection, student_id: str) -> dict[str, A
         "courses": courses,
         "course_by_id": course_by_id,
         "combo_defs": combo_defs,
+        "revoked": revoked,
         "options_by_req": options_by_req,
         "records": records,
         "records_by_id": records_by_id,
@@ -210,11 +229,16 @@ def state_fingerprint(conn: sqlite3.Connection, student_id: str) -> str:
         """,
         (student_id,),
     ).fetchall()
+    # 撤回是目录级变更：纳入指纹，使含被撤组合的旧试算被检出 stale
+    revoked = conn.execute(
+        "SELECT combo_id, revoked_at, id FROM combo_revocations ORDER BY combo_id"
+    ).fetchall()
     canonical = json.dumps(
         {
             "records": [tuple(r) for r in recs],
             "confirmations": [tuple(r) for r in confs],
             "usage": [tuple(r) for r in used],
+            "revoked_combos": [tuple(r) for r in revoked],
         },
         ensure_ascii=False,
         sort_keys=True,
@@ -286,6 +310,22 @@ def validate_selections(
                      req_id=req_id, combo_id=combo_id,
                      existing_combo_id=cur["combo_id"])
             )
+
+        revocation = state["revoked"].get(combo_id) if combo_id else None
+        if revocation is not None:
+            errors.append(
+                _err(
+                    "COMBO_REVOKED",
+                    f"{where}：组合 {combo_id} 已被教务撤回（撤回单 {revocation['id']}，"
+                    f"撤回时间 {revocation['revoked_at']}）；目录与新试算均已排除该组合，"
+                    "直接确认与旧试算单确认一律拒绝，请改用其他有效组合或改用释放的记录",
+                    req_id=req_id, combo_id=combo_id,
+                    revocation_id=revocation["id"],
+                    revoked_at=revocation["revoked_at"],
+                    reason=revocation.get("reason"),
+                )
+            )
+            continue
 
         combo = combo_defs.get(combo_id) if combo_id else None
         if combo is None:
@@ -476,7 +516,36 @@ def apply_batch(conn: sqlite3.Connection, student_id: str,
     batch_id = "B-" + uuid.uuid4().hex[:12].upper()
     created: list[dict[str, Any]] = []
     try:
-        with conn:  # 整批一个事务：任一插入失败则全部回滚
+        with immediate_tx(conn):  # BEGIN IMMEDIATE：整批一个写事务，任一失败全部回滚
+            # 撤回交错守卫：校验阶段可能早于某次撤回提交；拿到写锁后、写入前再核对一次。
+            # 本事务持锁期间撤回无法提交，因此这里看到的撤回态对整批写入是可靠的。
+            revoked_now = revoked_combo_map(conn)
+            guard_errors: list[dict[str, Any]] = []
+            for req_id, item in resolved.items():
+                rev = revoked_now.get(item["combo_id"])
+                if rev is not None:
+                    guard_errors.append(
+                        _err(
+                            "COMBO_REVOKED",
+                            f"组合 {item['combo_id']} 在确认写入时已被撤回"
+                            f"（撤回单 {rev['id']}）；本批含已撤回组合，一项也不写入",
+                            req_id=req_id, combo_id=item["combo_id"],
+                            revocation_id=rev["id"], revoked_at=rev["revoked_at"],
+                        )
+                    )
+            if guard_errors:
+                raise conflict(
+                    "BATCH_INVALID",
+                    "本批含已撤回组合，已整批退回；未写入任何确认，原有确认照旧",
+                    details={
+                        "trial_id": trial_id,
+                        "student_id": student_id,
+                        "error_count": len(guard_errors),
+                        "errors": guard_errors,
+                        "existing_confirmations": fetch_recognitions(conn, student_id),
+                    },
+                )
+
             for req_id, item in resolved.items():
                 cur = conn.execute(
                     "INSERT INTO recognitions(student_id, required_course_id, combo_id, batch_id)"
@@ -549,7 +618,251 @@ def confirm_trial(conn: sqlite3.Connection, trial_id: str) -> dict[str, Any]:
         conn.commit()
         raise batch_invalid_error(errors, conn, student_id, trial_id=trial_id)
 
-    return apply_batch(conn, student_id, resolved, trial_id=trial_id)
+    try:
+        return apply_batch(conn, student_id, resolved, trial_id=trial_id)
+    except APIError as exc:
+        # 交错兜底：校验通过后、写入前组合被撤回（或并发冲突）导致整批退回，
+        # 旧试算单同样置为 conflict，便于教务在 /api/trials 上看到终态。
+        if exc.code == "BATCH_INVALID":
+            conn.execute("UPDATE trials SET status='conflict' WHERE id=?", (trial_id,))
+            conn.commit()
+        raise
+
+
+# ---------------------------------------------------------------- 组合撤回（教务）
+
+def _revocation_roster(conn: sqlite3.Connection, revocation_id: str) -> list[dict[str, Any]]:
+    """读取撤回时冻结的受影响名单（学号/必修课/原确认批次 + 释放记录明细）。"""
+    rows = conn.execute(
+        """
+        SELECT id, revocation_id, recognition_id, student_id, student_name,
+               required_course_id, required_code, required_name,
+               combo_id, combo_name, batch_id, confirmed_at, seq
+        FROM revocation_affected
+        WHERE revocation_id=?
+        ORDER BY seq, id
+        """,
+        (revocation_id,),
+    ).fetchall()
+    roster: list[dict[str, Any]] = []
+    for row in rows:
+        entry = dict(row)
+        rec_rows = conn.execute(
+            """
+            SELECT record_id, ext_code, ext_name, hours, term
+            FROM revocation_affected_records
+            WHERE affected_id=?
+            ORDER BY ext_code
+            """,
+            (row["id"],),
+        ).fetchall()
+        entry["released_records"] = [dict(r) for r in rec_rows]
+        roster.append(entry)
+    return roster
+
+
+def get_revocation(
+    conn: sqlite3.Connection, combo_id: str, *, raise_if_missing: bool = True
+) -> dict[str, Any] | None:
+    """按组合编号查撤回单及其冻结名单；未撤回时按参数决定 404 或返回 None。"""
+    row = conn.execute("SELECT * FROM combo_revocations WHERE combo_id=?", (combo_id,)).fetchone()
+    if row is None:
+        if raise_if_missing:
+            raise not_found(
+                "REVOCATION_NOT_FOUND",
+                f"组合 {combo_id} 尚未被撤回，没有撤回单；可先调用 POST /api/combos/{combo_id}/revoke",
+            )
+        return None
+    data = dict(row)
+    data["roster"] = _revocation_roster(conn, data["id"])
+    data["affected_students"] = sorted({e["student_id"] for e in data["roster"]})
+    return data
+
+
+def list_revocations(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT * FROM combo_revocations ORDER BY revoked_at DESC, id DESC"
+    ).fetchall()
+    result: list[dict[str, Any]] = []
+    for row in rows:
+        item = dict(row)
+        item["affected_students"] = [
+            r[0]
+            for r in conn.execute(
+                "SELECT DISTINCT student_id FROM revocation_affected"
+                " WHERE revocation_id=? ORDER BY student_id",
+                (row["id"],),
+            ).fetchall()
+        ]
+        result.append(item)
+    return result
+
+
+def _delete_combo_recognitions(conn: sqlite3.Connection, combo_id: str) -> None:
+    """作废指定组合的全部抵认并释放其占用的修课记录。
+
+    只删 ``combo_id = ?`` 的 recognition 及其 recognition_records 链接；
+    同一确认批次中使用其他组合的抵认不在子查询范围内，原样保留。
+    （student_records 修课记录本身不删除，只是解除占用，可供新组合改用。）
+    """
+    conn.execute(
+        "DELETE FROM recognition_records WHERE recognition_id IN "
+        "(SELECT id FROM recognitions WHERE combo_id=?)",
+        (combo_id,),
+    )
+    conn.execute("DELETE FROM recognitions WHERE combo_id=?", (combo_id,))
+
+
+def revoke_combo(
+    conn: sqlite3.Connection,
+    combo_id: str,
+    reason: str | None = None,
+    operator: str | None = None,
+) -> dict[str, Any]:
+    """按组合编号撤回：一个事务内完成「建撤回单 → 冻结名单 → 作废抵认 → 释放占用」。
+
+    幂等：组合已撤回时直接返回首次撤回冻结的同一份名单（不重新快照——
+    此时相关 recognitions 已删除，重新快照会得到空名单），响应带
+    ``already_revoked=true``。任何一步失败事务整体回滚，目录/抵认/占用/名单原状。
+    """
+    combo_row = conn.execute(
+        """
+        SELECT c.id, c.name, c.required_course_id,
+               q.code AS required_code, q.name AS required_name
+        FROM combos c JOIN required_courses q ON q.id = c.required_course_id
+        WHERE c.id=?
+        """,
+        (combo_id,),
+    ).fetchone()
+    if combo_row is None:
+        raise not_found("COMBO_NOT_FOUND", f"认可组合 {combo_id} 不存在，无法撤回")
+
+    existing = get_revocation(conn, combo_id, raise_if_missing=False)
+    if existing is not None:
+        existing["already_revoked"] = True
+        existing["repeated"] = True
+        existing["message"] = (
+            f"组合 {combo_id} 已撤回（撤回单 {existing['id']}）；"
+            "重复撤回不重复作废，返回的是撤回时冻结的同一份名单"
+        )
+        return existing
+
+    reason = reason.strip() if isinstance(reason, str) and reason.strip() else None
+    operator = operator.strip() if isinstance(operator, str) and operator.strip() else None
+    revocation_id = "RV-" + uuid.uuid4().hex[:12].upper()
+
+    try:
+        with immediate_tx(conn):
+            # 1) 撤回单（UNIQUE(combo_id) 兼作并发重复撤回兜底）
+            conn.execute(
+                "INSERT INTO combo_revocations(id, combo_id, reason, operator)"
+                " VALUES (?,?,?,?)",
+                (revocation_id, combo_id, reason, operator),
+            )
+
+            # 2) 冻结「撤回生效时已经落账且使用该组合」的全部抵认（跨整届学生）
+            affected = conn.execute(
+                """
+                SELECT g.id AS recognition_id, g.student_id, s.name AS student_name,
+                       g.required_course_id, q.code AS required_code, q.name AS required_name,
+                       g.combo_id, c.name AS combo_name, g.batch_id, g.confirmed_at
+                FROM recognitions g
+                JOIN students s ON s.id = g.student_id
+                JOIN required_courses q ON q.id = g.required_course_id
+                JOIN combos c ON c.id = g.combo_id
+                WHERE g.combo_id=?
+                ORDER BY g.id
+                """,
+                (combo_id,),
+            ).fetchall()
+
+            student_ids: set[str] = set()
+            released_record_count = 0
+            for seq, aff in enumerate(affected, start=1):
+                cur = conn.execute(
+                    """
+                    INSERT INTO revocation_affected(
+                        revocation_id, recognition_id, student_id, student_name,
+                        required_course_id, required_code, required_name,
+                        combo_id, combo_name, batch_id, confirmed_at, seq
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        revocation_id, aff["recognition_id"], aff["student_id"],
+                        aff["student_name"], aff["required_course_id"], aff["required_code"],
+                        aff["required_name"], aff["combo_id"], aff["combo_name"],
+                        aff["batch_id"], aff["confirmed_at"], seq,
+                    ),
+                )
+                affected_pk = cur.lastrowid
+
+                rec_rows = conn.execute(
+                    """
+                    SELECT rr.record_id, r.ext_code, e.name AS ext_name, r.hours, r.term
+                    FROM recognition_records rr
+                    JOIN student_records r ON r.id = rr.record_id
+                    JOIN ext_courses e ON e.code = r.ext_code
+                    WHERE rr.recognition_id=?
+                    ORDER BY rr.record_id
+                    """,
+                    (aff["recognition_id"],),
+                ).fetchall()
+                for rec in rec_rows:
+                    conn.execute(
+                        """
+                        INSERT INTO revocation_affected_records
+                            (affected_id, record_id, ext_code, ext_name, hours, term)
+                        VALUES (?,?,?,?,?,?)
+                        """,
+                        (affected_pk, rec["record_id"], rec["ext_code"],
+                         rec["ext_name"], rec["hours"], rec["term"]),
+                    )
+                    released_record_count += 1
+                student_ids.add(aff["student_id"])
+
+            # 3) 只作废该组合的抵认并释放占用（同批次其他抵认保留）
+            _delete_combo_recognitions(conn, combo_id)
+
+            # 4) 回填计数
+            conn.execute(
+                """
+                UPDATE combo_revocations
+                SET affected_count=?, student_count=?, released_record_count=?
+                WHERE id=?
+                """,
+                (len(affected), len(student_ids), released_record_count, revocation_id),
+            )
+    except sqlite3.IntegrityError as exc:
+        # 并发重复撤回：UNIQUE(combo_id) 冲突 → 回滚本次事务，返回已提交的同一名单
+        existing = get_revocation(conn, combo_id, raise_if_missing=False)
+        if existing is not None:
+            existing["already_revoked"] = True
+            existing["repeated"] = True
+            existing["message"] = "另一并发撤回已生效，返回其冻结的同一份名单"
+            return existing
+        raise conflict(
+            "REVOCATION_FAILED",
+            f"撤回写入失败，目录、抵认、占用与名单均保持原状：{exc}",
+        ) from exc
+    except sqlite3.Error as exc:
+        # immediate_tx 已回滚；这里把底层错误统一成业务错误体
+        raise APIError(
+            500, "REVOCATION_FAILED",
+            f"撤回失败，事务已回滚，目录、抵认、占用和名单均保持原状：{exc}",
+        ) from exc
+
+    result = get_revocation(conn, combo_id)
+    assert result is not None
+    result["already_revoked"] = False
+    result["repeated"] = False
+    result["message"] = (
+        f"已按组合编号撤回 {combo_id}（{combo_row['name']}，"
+        f"属于必修 {combo_row['required_code']} {combo_row['required_name']}）："
+        f"作废 {result['affected_count']} 条已落账抵认、涉及 {result['student_count']} 名学号、"
+        f"释放 {result['released_record_count']} 条修课记录；"
+        "原确认批次中使用其他组合的抵认照常有效，释放的记录可被新组合改用"
+    )
+    return result
 
 
 # ---------------------------------------------------------------- 学生与记录
@@ -668,18 +981,61 @@ def catalog(conn: sqlite3.Connection) -> dict[str, Any]:
     ext = [dict(r) for r in conn.execute(
         "SELECT code, name, hours FROM ext_courses ORDER BY code"
     ).fetchall()]
+    course_rows = fetch_courses(conn)
+    course_by_id = {c["id"]: c for c in course_rows}
+    # 取全部组合定义（含已撤回），再按撤回标记分区：有效组合进课程目录，
+    # 已撤回组合进 revoked_combos 清单（不再出现在任何 required_courses[].combos 中）。
+    all_combos = fetch_combo_defs(conn, include_revoked=True)
+    revoked = revoked_combo_map(conn)
+
+    def _combo_items(combo: dict[str, Any]) -> list[dict[str, Any]]:
+        items = []
+        for code in combo["items"]:
+            er = conn.execute(
+                "SELECT code, name, hours FROM ext_courses WHERE code=?", (code,)
+            ).fetchone()
+            items.append(dict(er) if er else {"code": code, "name": code, "hours": None})
+        return items
+
     courses = []
-    for c in fetch_courses(conn):
+    for c in course_rows:
         combos = []
-        for cid, combo in fetch_combo_defs(conn).items():
-            if combo["required_course_id"] != c["id"]:
+        for cid, combo in all_combos.items():
+            if combo["required_course_id"] != c["id"] or cid in revoked:
                 continue
-            items = []
-            for code in combo["items"]:
-                er = conn.execute(
-                    "SELECT code, name, hours FROM ext_courses WHERE code=?", (code,)
-                ).fetchone()
-                items.append(dict(er) if er else {"code": code, "name": code, "hours": None})
-            combos.append({**{k: combo[k] for k in ("id", "name", "note")}, "items": items})
+            combos.append({
+                **{k: combo[k] for k in ("id", "name", "note")},
+                "items": _combo_items(combo),
+            })
         courses.append({**c, "combos": combos})
-    return {"ext_courses": ext, "required_courses": courses}
+
+    revoked_combos = []
+    for cid, rev in revoked.items():
+        combo = all_combos.get(cid)
+        if combo is None:
+            continue  # 组合定义行缺失（异常数据）时不输出，撤回单仍可经撤回接口查询
+        req = course_by_id.get(combo["required_course_id"], {})
+        revoked_combos.append({
+            "combo_id": cid,
+            "combo_name": combo["name"],
+            "note": combo["note"],
+            "items": _combo_items(combo),
+            "required_course_id": combo["required_course_id"],
+            "required_code": req.get("code"),
+            "required_name": req.get("name"),
+            "revocation_id": rev["id"],
+            "revoked_at": rev["revoked_at"],
+            "reason": rev.get("reason"),
+            "operator": rev.get("operator"),
+            "affected_count": rev["affected_count"],
+            "student_count": rev["student_count"],
+            "released_record_count": rev["released_record_count"],
+        })
+    revoked_combos.sort(key=lambda x: x["combo_id"])
+
+    return {
+        "ext_courses": ext,
+        "required_courses": courses,
+        "revoked_combos": revoked_combos,
+        "revoked_combo_ids": sorted(revoked.keys()),
+    }

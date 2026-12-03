@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -40,6 +41,25 @@ def get_conn():
         yield conn
     finally:
         conn.close()
+
+
+@contextmanager
+def immediate_tx(conn: sqlite3.Connection):
+    """显式 ``BEGIN IMMEDIATE`` 写事务：开局即取 RESERVED 写锁。
+
+    用于「先检查状态、再写入」的关键路径（确认批次 / 组合撤回）：
+    两个写事务在 BEGIN IMMEDIATE 处串行，后到者在 busy_timeout 内等锁，
+    拿到锁后看到的一定是已提交的最新状态，从而堵住「校验通过后、写入前
+    组合被撤回」这类交错窗口。块内异常 → rollback 并原样抛出；正常结束 → commit。
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+    except BaseException:
+        conn.rollback()
+        raise
+    else:
+        conn.commit()
 
 
 SCHEMA = """
@@ -126,6 +146,52 @@ CREATE TABLE IF NOT EXISTS trials (
     confirmed_at     TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_trials_student ON trials(student_id);
+
+-- 组合撤回单：教务按组合编号撤回批错组合。
+-- 一个组合至多一条撤回单（UNIQUE(combo_id)）：重复撤回幂等返回同一条单与同一份名单。
+-- 注意：combos 行本身保留（撤回标记以本表存在为准），目录/试算/确认据此排除。
+CREATE TABLE IF NOT EXISTS combo_revocations (
+    id                     TEXT PRIMARY KEY,      -- RV-XXXXXXXXXXXX
+    combo_id               TEXT NOT NULL UNIQUE REFERENCES combos(id),
+    reason                 TEXT,                  -- 撤回原因（教务填写）
+    operator               TEXT,                   -- 操作人
+    revoked_at             TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+    affected_count         INTEGER NOT NULL DEFAULT 0,  -- 撤回瞬间已落账并被作废的抵认条数
+    student_count          INTEGER NOT NULL DEFAULT 0,  -- 涉及学号数
+    released_record_count  INTEGER NOT NULL DEFAULT 0   -- 释放的外校修课记录条数
+);
+
+-- 撤回名单快照：撤回生效那一刻「已经落账且使用该组合」的抵认，
+-- 冻结学号 / 必修课 / 原确认批次等关键信息；随后 recognitions 行被删除，
+-- 重复撤回或事后查询仍得到这同一份名单。
+CREATE TABLE IF NOT EXISTS revocation_affected (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    revocation_id      TEXT NOT NULL REFERENCES combo_revocations(id) ON DELETE CASCADE,
+    recognition_id     INTEGER,                    -- 原 recognitions.id（作废删除后仅作溯源）
+    student_id         TEXT NOT NULL,              -- 受影响学号
+    student_name       TEXT,
+    required_course_id TEXT NOT NULL,              -- 受影响必修课
+    required_code      TEXT,
+    required_name      TEXT,
+    combo_id           TEXT NOT NULL,
+    combo_name         TEXT,
+    batch_id           TEXT NOT NULL,              -- 原确认批次号
+    confirmed_at       TEXT,
+    seq                INTEGER NOT NULL            -- 名单内顺序
+);
+CREATE INDEX IF NOT EXISTS idx_rev_affected_rev ON revocation_affected(revocation_id);
+CREATE INDEX IF NOT EXISTS idx_rev_affected_student ON revocation_affected(student_id);
+
+-- 每条被作废抵认当时占用、撤回后释放的外校修课记录（名单内的占用明细快照）
+CREATE TABLE IF NOT EXISTS revocation_affected_records (
+    affected_id INTEGER NOT NULL REFERENCES revocation_affected(id) ON DELETE CASCADE,
+    record_id   INTEGER,
+    ext_code    TEXT NOT NULL,
+    ext_name    TEXT,
+    hours       INTEGER,
+    term        TEXT,
+    PRIMARY KEY (affected_id, ext_code)
+);
 """
 
 

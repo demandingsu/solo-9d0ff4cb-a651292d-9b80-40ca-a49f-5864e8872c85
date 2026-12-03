@@ -33,3 +33,15 @@ class TrialCreate(BaseModel):
 class ConfirmBatchIn(BaseModel):
     student_id: str = Field(examples=["S2026001"])
     selections: list[SelectionIn] = Field(min_length=1, max_length=16)
+
+
+class RevokeRequest(BaseModel):
+    reason: str | None = Field(
+        default=None, max_length=500,
+        examples=["组合构件认定错误：该外校课与必修课程目标不一致，批错组合"],
+        description="撤回原因（教务填写，随撤回单与名单永久保存）",
+    )
+    operator: str | None = Field(
+        default=None, max_length=64, examples=["教务-王老师"],
+        description="操作人（教务账号/姓名，演示环境可省略）",
+    )

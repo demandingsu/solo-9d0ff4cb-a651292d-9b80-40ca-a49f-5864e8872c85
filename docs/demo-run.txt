@@ -17,7 +17,7 @@
 >>> POST /api/trials -> HTTP 201
     请求: {"student_id": "S2026001", "tentative": [{"required_course_id": "R2", "combo_id": "C21"}]}
   [PASS] 创建试算单成功
-    试算单 T-E2959943FB3A；创建时暂选校验错误：[]
+    试算单 T-7F48DB598A2C；创建时暂选校验错误：[]
   [PASS] 暂选 R2→C21 当前合规（记录存在且未被占用）
 
   --- 无老师暂选：全局最省学时方案（沿用已确认 R3→C31）---
@@ -49,17 +49,17 @@
 >>> GET /api/students/S2026001 -> HTTP 200
   [PASS] 试算后 S2026001 仍只有种子确认 R3（试算不占记录）
 
->>> POST /api/trials/T-E2959943FB3A/confirm -> HTTP 201
+>>> POST /api/trials/T-7F48DB598A2C/confirm -> HTTP 201
   [PASS] 合规但增加补修的暂选确认成功（201，1 项）
-    确认结果：{"batch_id": "B-5BD6BA0D42C8", "student_id": "S2026001", "trial_id": "T-E2959943FB3A", "confirmed_count": 1, "confirmed": [{"recognition_id": 3, "required_course_id": "R2", "combo_id": "C21", "record_ids": [1]}], "message": "整批确认成功；试算本身不占记录，此刻起相关外校记录被正式占用"}
+    确认结果：{"batch_id": "B-81AF41132472", "student_id": "S2026001", "trial_id": "T-7F48DB598A2C", "confirmed_count": 1, "confirmed": [{"recognition_id": 3, "required_course_id": "R2", "combo_id": "C21", "record_ids": [1]}], "message": "整批确认成功；试算本身不占记录，此刻起相关外校记录被正式占用"}
 
 >>> GET /api/students/S2026001 -> HTTP 200
   [PASS] 确认后 S2026001 抵认态为 {'R3': 'C31', 'R2': 'C21'}
 
->>> GET /api/trials/T-E2959943FB3A -> HTTP 200
+>>> GET /api/trials/T-7F48DB598A2C -> HTTP 200
   [PASS] 试算单状态已置为 confirmed
 
->>> POST /api/trials/T-E2959943FB3A/confirm -> HTTP 409
+>>> POST /api/trials/T-7F48DB598A2C/confirm -> HTTP 409
   [PASS] 重复确认同一试算被拒（409 TRIAL_ALREADY_CONFIRMED）
 
 ==============================================================================
@@ -73,20 +73,20 @@
 >>> POST /api/trials -> HTTP 201
     请求: {"student_id": "S2026002", "tentative": [{"required_course_id": "R1", "combo_id": "C12"}]}
   [PASS] 旧试算创建成功（当时 R1→C12 所需 MATH-EXT-01/02 均空闲）
-    旧试算 T-D1ED235E9A48：基线补修 120，带暂选 144，Δ+24
+    旧试算 T-3370F3C15A81：基线补修 120，带暂选 144，Δ+24
   [PASS] 旧试算创建时暂选合规
 
 >>> POST /api/confirmations -> HTTP 201
     请求: {"student_id": "S2026002", "selections": [{"required_course_id": "R2", "combo_id": "C21"}]}
   [PASS] 期间另一批确认 R2→C21 成功（占用 MATH-EXT-01）
 
->>> GET /api/trials/T-D1ED235E9A48 -> HTTP 200
-    旧试算复检：stale=True valid=False fingerprint eb212d3ca1fccc73 → 1b12460b424642cc
+>>> GET /api/trials/T-3370F3C15A81 -> HTTP 200
+    旧试算复检：stale=True valid=False fingerprint b721134c4946163d → 0963e385b1524912
       冲突预检：[RECORD_ALREADY_USED] 外校记录 MATH-EXT-01（高等数学（外校））已被确认抵认 R2→C21 占用，每条外校记录只能使用一次
   [PASS] GET 旧试算已能检出状态过期与冲突
   [PASS] 冲突原因包含 RECORD_ALREADY_USED（MATH-EXT-01 已被 R2→C21 占用）
 
->>> POST /api/trials/T-D1ED235E9A48/confirm -> HTTP 409
+>>> POST /api/trials/T-3370F3C15A81/confirm -> HTTP 409
   [PASS] 确认旧试算被整批退回（HTTP 409 BATCH_INVALID）
     退回明细错误码：["RECORD_ALREADY_USED"]
     退回信息：本批抵认存在无效项，已整批退回；未写入任何确认，原有确认照旧
@@ -97,7 +97,7 @@
     冲突后 S2026002 确认态：{'R3': 'C31', 'R2': 'C21'}
   [PASS] 旧试算的 R1→C12 未写入；种子 R3 与期间 R2 确认均照旧保留
 
->>> GET /api/trials/T-D1ED235E9A48 -> HTTP 200
+>>> GET /api/trials/T-3370F3C15A81 -> HTTP 200
   [PASS] 旧试算状态标记为 conflict
 
 ==============================================================================
